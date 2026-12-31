@@ -1,0 +1,454 @@
+diff --git a/fs/Kconfig.susfs b/fs/Kconfig.susfs
+index 05c0c44..ea04ac3 100644
+--- a/fs/Kconfig.susfs
++++ b/fs/Kconfig.susfs
+@@ -5,6 +5,11 @@
+ menu "SUSFS (parent-kernel options)"
+ 	depends on KSU
+ 
++config XXKSU_MANUAL_HOOKS
++	bool "Use xxKSU manual hooks"
++	depends on KSU
++	default y
++
+ config KSU_SUSFS
+ 	bool "SUSFS"
+ 	depends on KSU != m && THREAD_INFO_IN_TASK && 64BIT
+diff --git a/fs/exec.c b/fs/exec.c
+index 6425f44..8d94bf8 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1,3 +1,4 @@
++#include <linux/xxksu_manual_hooks.h>
+ /*
+  *  linux/fs/exec.c
+  *
+@@ -2083,20 +2084,12 @@ int do_execve_file(struct file *file, void *__argv, void *__envp)
+ 
+ 	return __do_execve_file(AT_FDCWD, NULL, argv, envp, 0, file);
+ }
+-#ifdef CONFIG_KSU
+-__attribute__((hot))
+-extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+-				void *argv, void *envp, int *flags);
+-#endif
+ int do_execve(struct filename *filename,
+ 	const char __user *const __user *__argv,
+ 	const char __user *const __user *__envp)
+ {
+ 	struct user_arg_ptr argv = { .ptr.native = __argv };
+ 	struct user_arg_ptr envp = { .ptr.native = __envp };
+-#ifdef CONFIG_KSU
+-	ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+-#endif
+ 	return do_execveat_common(AT_FDCWD, filename, argv, envp, 0);
+ }
+ 
+@@ -2124,9 +2117,6 @@ static int compat_do_execve(struct filename *filename,
+ 		.is_compat = true,
+ 		.ptr.compat = __envp,
+ 	};
+-#ifdef CONFIG_KSU // 32-bit ksud and 32-on-64 support
+-	ksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);
+-#endif	
+ 	return do_execveat_common(AT_FDCWD, filename, argv, envp, 0);
+ }
+ 
+@@ -2181,6 +2171,9 @@ SYSCALL_DEFINE3(execve,
+ 		const char __user *const __user *, argv,
+ 		const char __user *const __user *, envp)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_handle_sys_execve(&filename, &argv, &envp);
++#endif
+ #ifdef CONFIG_KDP_CRED
+ 	struct filename *path = getname(filename);
+ 	int error = PTR_ERR(path);
+@@ -2234,6 +2227,9 @@ SYSCALL_DEFINE5(execveat,
+ 		const char __user *const __user *, envp,
+ 		int, flags)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_handle_sys_execveat(&fd, &filename, &argv, &envp, &flags);
++#endif
+ 	int lookup_flags = (flags & AT_EMPTY_PATH) ? LOOKUP_EMPTY : 0;
+ 
+ 	return do_execveat(fd,
+@@ -2246,6 +2242,9 @@ COMPAT_SYSCALL_DEFINE3(execve, const char __user *, filename,
+ 	const compat_uptr_t __user *, argv,
+ 	const compat_uptr_t __user *, envp)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_handle_sys_execve(&filename, &argv, &envp);
++#endif
+ 	return compat_do_execve(getname(filename), argv, envp);
+ }
+ 
+@@ -2255,6 +2254,9 @@ COMPAT_SYSCALL_DEFINE5(execveat, int, fd,
+ 		       const compat_uptr_t __user *, envp,
+ 		       int,  flags)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_handle_sys_execveat(&fd, &filename, &argv, &envp, &flags);
++#endif
+ 	int lookup_flags = (flags & AT_EMPTY_PATH) ? LOOKUP_EMPTY : 0;
+ 
+ 	return compat_do_execveat(fd,
+diff --git a/fs/open.c b/fs/open.c
+index 7f6e0b8..dbee698 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -31,6 +31,9 @@
+ #include <linux/ima.h>
+ #include <linux/dnotify.h>
+ #include <linux/compat.h>
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_def.h>
++#endif
+ 
+ #include "internal.h"
+ 
+@@ -353,16 +356,17 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
+ 	}
+ 	return error;
+ }
+-#ifdef CONFIG_KSU
+-__attribute__((hot)) 
+-extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
+-				int *mode, int *flags);
+-#endif
+ /*
+  * access() needs to use the real uid/gid, not the effective uid/gid.
+  * We do this by temporarily clearing all FS-related capabilities and
+  * switching the fsuid/fsgid around to the real ones.
+  */
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++extern int susfs_xxksu_handle_faccessat(int *dfd, struct filename **filename,
++					int *mode, int *flags);
++extern int filename_lookup(int dfd, struct filename *name, unsigned flags,
++			   struct path *path, struct path *root);
++#endif
+ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ {
+ 	const struct cred *old_cred;
+@@ -372,8 +376,8 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ 	struct vfsmount *mnt;
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
+-#ifdef CONFIG_KSU
+-	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	struct filename *fname = NULL;
+ #endif
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+@@ -416,7 +420,14 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ 
+ 	old_cred = override_creds(override_cred);
+ retry:
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	fname = getname_flags(filename, lookup_flags, NULL);
++	if (likely(!susfs_is_current_proc_no_su()))
++		susfs_xxksu_handle_faccessat(&dfd, &fname, &mode, NULL);
++	res = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
++#else
+ 	res = user_path_at(dfd, filename, lookup_flags, &path);
++#endif
+ 	if (res)
+ 		goto out;
+ 
+diff --git a/fs/stat.c b/fs/stat.c
+index 99be0e0..c3e5359 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -20,11 +20,16 @@
+ 
+ #include <linux/uaccess.h>
+ #include <asm/unistd.h>
++#include <linux/xxksu_manual_hooks.h>
+ #ifdef CONFIG_KSU_SUSFS
+ #include <linux/susfs_def.h>
+ #include "mount.h"
+ #endif
+ 
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++extern int susfs_xxksu_handle_stat(int *dfd, struct filename **filename, int *flags);
++#endif
++
+ #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
+ extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);
+@@ -196,6 +201,11 @@ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 	struct path path;
+ 	int error = -EINVAL;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	struct filename *fname = NULL;
++	extern int filename_lookup(int dfd, struct filename *name, unsigned flags,
++				   struct path *path, struct path *root);
++#endif
+ 
+ 	if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT |
+ 		       AT_EMPTY_PATH | KSTAT_QUERY_FLAGS)) != 0)
+@@ -209,7 +219,14 @@ int vfs_statx(int dfd, const char __user *filename, int flags,
+ 		lookup_flags |= LOOKUP_EMPTY;
+ 
+ retry:
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	fname = getname_flags(filename, lookup_flags, NULL);
++	if (likely(!susfs_is_current_proc_no_su()))
++		susfs_xxksu_handle_stat(&dfd, &fname, &flags);
++	error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
++#else
+ 	error = user_path_at(dfd, filename, lookup_flags, &path);
++#endif
+ 	if (error)
+ 		goto out;
+ 
+@@ -379,32 +396,18 @@ SYSCALL_DEFINE2(newlstat, const char __user *, filename,
+ 
+ 	return cp_new_stat(&stat, statbuf);
+ }
+-#ifdef CONFIG_KSU
+-__attribute__((hot)) 
+-extern int ksu_handle_stat(int *dfd, const char __user **filename_user,
+-				int *flags);
+-#endif
+ #if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)
+ SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
+ 		struct stat __user *, statbuf, int, flag)
+ {
+ 	struct kstat stat;
+ 	int error;
+-#ifdef CONFIG_KSU
+-	ksu_handle_stat(&dfd, &filename, &flag);
+-#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+ 	return cp_new_stat(&stat, statbuf);
+ }
+ #endif
+-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)
+-extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+-#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+-extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr); // for 32-bit
+-#endif
+-#endif
+ SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
+ {
+ 	struct kstat stat;
+@@ -412,7 +415,7 @@ SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
+ 
+ 	if (!error)
+ 		error = cp_new_stat(&stat, statbuf);
+-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
+ 	ksu_handle_newfstat_ret(&fd, &statbuf);
+ #endif
+ 	return error;
+@@ -534,7 +537,7 @@ SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)
+ 
+ 	if (!error)
+ 		error = cp_new_stat64(&stat, statbuf);
+-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD) // for 32-bit
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
+ 	ksu_handle_fstat64_ret(&fd, &statbuf);
+ #endif
+ 	return error;
+@@ -545,9 +548,6 @@ SYSCALL_DEFINE4(fstatat64, int, dfd, const char __user *, filename,
+ {
+ 	struct kstat stat;
+ 	int error;
+-#ifdef CONFIG_KSU // 32-bit su
+-	ksu_handle_stat(&dfd, &filename, &flag); 
+-#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+diff --git a/fs/susfs_ksu_glue.c b/fs/susfs_ksu_glue.c
+index 18496ac..f927c1e 100644
+--- a/fs/susfs_ksu_glue.c
++++ b/fs/susfs_ksu_glue.c
+@@ -3,6 +3,9 @@
+ #include <linux/cred.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/string.h>
+ #include <linux/types.h>
+ #include <linux/susfs.h>
+ #include <linux/susfs_def.h>
+@@ -78,4 +81,37 @@ late_initcall(susfs_ksu_glue_init);
+ 
+ u32 susfs_ksu_sid __weak;
+ u32 susfs_priv_app_sid __weak;
++
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++#include <linux/xxksu_parent_bridge.h>
++
++static void susfs_xxksu_su_to_sh(struct filename **filename)
++{
++	struct filename *fn;
++
++	if (!filename || IS_ERR_OR_NULL(*filename) ||
++	    !xxksu_parent_sucompat_enabled() ||
++	    !xxksu_parent_uid_allowed(current_uid().val) ||
++	    likely(strcmp((*filename)->name, "/system/bin/su")))
++		return;
++	fn = getname_kernel("/system/bin/sh");
++	if (IS_ERR(fn))
++		return;
++	putname(*filename);
++	*filename = fn;
++}
++
++int susfs_xxksu_handle_faccessat(int *dfd, struct filename **filename,
++				 int *mode, int *flags)
++{
++	susfs_xxksu_su_to_sh(filename);
++	return 0;
++}
++
++int susfs_xxksu_handle_stat(int *dfd, struct filename **filename, int *flags)
++{
++	susfs_xxksu_su_to_sh(filename);
++	return 0;
++}
++#endif
+ #endif
+diff --git a/include/linux/xxksu_manual_hooks.h b/include/linux/xxksu_manual_hooks.h
+new file mode 100644
+index 0000000..d988724
+--- /dev/null
++++ b/include/linux/xxksu_manual_hooks.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_XXKSU_MANUAL_HOOKS_H
++#define _LINUX_XXKSU_MANUAL_HOOKS_H
++#include <linux/compiler.h>
++#include <linux/types.h>
++struct cred;
++struct inode;
++struct dentry;
++struct file;
++struct linux_binprm;
++struct stat;
++struct stat64;
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++int ksu_handle_sys_execve(const char __user **filename, void *argv, void *envp);
++int ksu_handle_sys_execveat(int *fd, const char __user **filename, void *argv, void *envp, int *flags);
++int ksu_task_fix_setuid(struct cred *new, const struct cred *old, int flags);
++int ksu_inode_rename(struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir, struct dentry *new_dentry);
++int ksu_bprm_check(struct linux_binprm *bprm);
++int ksu_file_permission(struct file *file, int mask);
++int ksu_hide_setprocattr(const char *name, void *value, size_t size);
++int ksu_hide_inode_setxattr(struct dentry *dentry, const char *name, void *value, size_t *size, int *flags);
++void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
++void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
++#endif
++#endif
+diff --git a/kernel/reboot.c b/kernel/reboot.c
+index 33b2b8a..fb97a24 100644
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -282,8 +282,8 @@ static DEFINE_MUTEX(reboot_mutex);
+  *
+  * reboot doesn't sync: do that yourself before calling this.
+  */
+-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)
+-extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs_ksu.h>
+ #endif
+ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 		void __user *, arg)
+@@ -291,8 +291,10 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 	struct pid_namespace *pid_ns = task_active_pid_ns(current);
+ 	char buffer[256];
+ 	int ret = 0;
+-#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_KPROBES_KSUD)
+-	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
++#ifdef CONFIG_KSU_SUSFS
++	if (system_state == SYSTEM_RUNNING &&
++	    (u32)magic1 == SUSFS_KSU_INSTALL_MAGIC1)
++		return susfs_ksu_sys_reboot(magic1, magic2, cmd, &arg);
+ #endif
+ 	/* We only trust the superuser with rebooting the system. */
+ 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
+diff --git a/security/security.c b/security/security.c
+index a634259..686b942 100644
+--- a/security/security.c
++++ b/security/security.c
+@@ -1,3 +1,4 @@
++#include <linux/xxksu_manual_hooks.h>
+ /*
+  * Security plug functions
+  *
+@@ -774,6 +775,10 @@ int security_bprm_set_creds(struct linux_binprm *bprm)
+ 
+ int security_bprm_check(struct linux_binprm *bprm)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_bprm_check(bprm);
++#endif
++
+ 	int ret;
+ 
+ 	ret = call_int_hook(bprm_check_security, 0, bprm);
+@@ -1138,6 +1143,10 @@ int security_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
+ 			   struct inode *new_dir, struct dentry *new_dentry,
+ 			   unsigned int flags)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_inode_rename(old_dir, old_dentry, new_dir, new_dentry);
++#endif
++
+         if (unlikely(IS_PRIVATE(d_backing_inode(old_dentry)) ||
+             (d_is_positive(new_dentry) && IS_PRIVATE(d_backing_inode(new_dentry)))))
+ 		return 0;
+@@ -1198,6 +1207,10 @@ int security_inode_getattr(const struct path *path)
+ int security_inode_setxattr(struct dentry *dentry, const char *name,
+ 			    const void *value, size_t size, int flags)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_hide_inode_setxattr(dentry, name, (void *)value, &size, &flags);
++#endif
++
+ 	int ret;
+ 
+ 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
+@@ -1349,6 +1362,10 @@ int security_kernfs_init_security(struct kernfs_node *kn_dir,
+ 
+ int security_file_permission(struct file *file, int mask)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_file_permission(file, mask);
++#endif
++
+ 	int ret;
+ 
+ 	ret = call_int_hook(file_permission, 0, file, mask);
+@@ -1624,6 +1641,10 @@ int security_kernel_load_data(enum kernel_load_data_id id)
+ int security_task_fix_setuid(struct cred *new, const struct cred *old,
+ 			     int flags)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_task_fix_setuid(new, old, flags);
++#endif
++
+ 	return call_int_hook(task_fix_setuid, 0, new, old, flags);
+ }
+ 
+@@ -1884,6 +1905,10 @@ int security_getprocattr(struct task_struct *p, const char *lsm, char *name,
+ int security_setprocattr(const char *lsm, const char *name, void *value,
+ 			 size_t size)
+ {
++#ifdef CONFIG_XXKSU_MANUAL_HOOKS
++	(void)ksu_hide_setprocattr(name, value, size);
++#endif
++
+ 	struct security_hook_list *hp;
+ 
+ 	hlist_for_each_entry(hp, &security_hook_heads.setprocattr, list) {

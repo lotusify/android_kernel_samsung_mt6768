@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       su:
-        description: Root (BakaSU 1.0.0 or Next legacy for Manager 3.4.2)
+        description: Root (BakaSU 1.0.0, xxKSU, or Next legacy for Manager 3.4.2) with SUSFS and NoMount
         type: choice
-        options: [BakaSU, KernelSU Next, Custom]
+        options: [BakaSU, xxKSU, KernelSU Next, Custom]
         default: BakaSU
         required: true
       repo:
-        description: 'Custom only: public GitHub URL (compatible BakaSU or Next fork)'
+        description: 'Custom only: public GitHub URL (compatible BakaSU, xxKSU or Next fork)'
         type: string
         required: false
       ref:
@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        su: ${{ fromJSON(github.event_name == 'push' && '["BakaSU","KernelSU Next"]' || format('[{0}]', toJSON(inputs.su))) }}
+        su: ${{ fromJSON(github.event_name == 'push' && '["BakaSU","xxKSU","KernelSU Next"]' || format('[{0}]', toJSON(inputs.su))) }}
     name: ${{ matrix.su }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90

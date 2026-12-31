@@ -32,27 +32,36 @@ case "$flavor" in
     BakaSU)
         export CROSS_COMPILE_ARM32="$TC/bin/arm-linux-gnueabi-"
         cat >> "$out/.config" <<'CONF'
-CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y
-CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y
-CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y
-# CONFIG_KSU_MULTI_MANAGER_SUPPORT is not set
+# CONFIG_KSU_MANUAL_HOOK is not set
 # CONFIG_KSU_TRACEPOINT_HOOK is not set
-# CONFIG_KSU_SUSFS is not set
+# CONFIG_KSU_MULTI_MANAGER_SUPPORT is not set
+CONF
+        ;;
+    xxKSU)
+        cat >> "$out/.config" <<'CONF'
+CONFIG_XXKSU_MANUAL_HOOKS=y
+# CONFIG_KSU_LSM_SECURITY_HOOKS is not set
+# CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
+# CONFIG_KSU_HACK_ARM64_BRANCH_LINK is not set
 CONF
         ;;
     KernelSU-Next)
-        extra=(KSU_VERSION_OVERRIDE=33337 KSU_VERSION_TAG_OVERRIDE=legacy-aff55cb-local-nonhide)
-        echo '# CONFIG_KSU_ALLOWLIST_WORKAROUND is not set' >> "$out/.config"
+        extra=(KSU_VERSION_OVERRIDE=33337 KSU_VERSION_TAG_OVERRIDE=legacy-aff55cb-lumi-susfs)
+        cat >> "$out/.config" <<'CONF'
+CONFIG_KSU_MANUAL_HOOK=y
+# CONFIG_KSU_ALLOWLIST_WORKAROUND is not set
+CONF
         ;;
     *) echo "Unsupported driver" >&2; exit 2 ;;
 esac
 kmake() { make -C "$src" O="$out" -j"${JOBS:-4}" READELF="$READELF" "${extra[@]}" "$@"; }
 kmake olddefconfig
-for key in MACH_MT6768 SMCDSD_PANEL_A32 KSU KSU_MANUAL_HOOK SECCOMP SECCOMP_FILTER ALWAYS_ENFORCE SECURITY_SELINUX; do
+for key in MACH_MT6768 SMCDSD_PANEL_A32 KSU SECCOMP SECCOMP_FILTER ALWAYS_ENFORCE SECURITY_SELINUX EROFS_FS KALLSYMS KALLSYMS_ALL KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP KSU_SUSFS_PRIORITY_UID_FILTER NOMOUNT; do
     grep -Fxq "CONFIG_$key=y" "$out/.config" || { echo "Missing CONFIG_$key" >&2; exit 1; }
 done
 kmake prepare scripts
-kmake init/version.o security/selinux/
-kmake drivers/kernelsu/ fs/open.o fs/exec.o fs/stat.o kernel/reboot.o
+kmake headers_install INSTALL_HDR_PATH="$out/usr"
+kmake init/version.o security/selinux/ fs/susfs.o fs/nomount/nomount.o
+kmake drivers/kernelsu/ fs/open.o fs/exec.o fs/stat.o kernel/reboot.o kernel/sys.o
 kmake Image.gz
 python3 build/verify.py "$out" "$RUNNER_TEMP/a32-result" "$meta"

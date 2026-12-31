@@ -1,4 +1,4 @@
-"""Download a verified driver snapshot into an empty staging directory."""
+"""Download verified driver, SUSFS core, and NoMount snapshots into staging."""
 
 import hashlib
 import io
@@ -14,9 +14,25 @@ from pathlib import Path, PurePosixPath
 PINS = {
     "BakaSU": ("Baka-SU/BakaSU", "5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac",
                "cdae079701ecab06306393bbde49adfb2694b7dd20430559ceb7f6f4c2215a23"),
+    "xxKSU": ("Najip/xxKSU", "42423a37555c68ccc1bc05195be073e578d0740b",
+              "e28b7ee3514d7ca31c654372e96ae49bc3c5b3a956255cb7e192f67c0bbeabfa"),
     "KernelSU Next": ("KernelSU-Next/KernelSU-Next", "aff55cb161b41be6668079b32db9b8609c7640fa",
                       "fa3b9335eadb552f5ab37a2f920db0da6b808eeccecd8f512a79c5d8331d9f1f"),
 }
+SUSFS = (
+    "JackA1ltman/NonGKI_Kernel_Build_2nd",
+    "9cf4a5cf8598f4ed0cb4ecf3513702eaf0d32a4b",
+    "Patches/Patch/susfs_patch_to_4.14.patch",
+    "f14378de7e4f1b16b24b9900bf0d638615a7af621d0b2828b3b69cd15d0405ef",
+)
+SUSFS_CORE_FILES = {"fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"}
+NOMOUNT = (
+    "maxsteeel/nomount",
+    "76dd549067e6b17eab588fd16cb88984cbe1f517",
+    "v2.4.1",
+    900,
+    "c79e28d00ccf454e7ee72c4bf610da008593807f1dbc6051803b9e4dde691633",
+)
 LIMIT = 32 * 1024 * 1024
 
 
@@ -81,14 +97,13 @@ def extract(archive, choice, selection, stage):
         fail("Wrong source revision")
     families = {
         "5d2cd2c02d7de4b57f16eb08c998f790b03a7ee321a1ab5e31b46f0649ac8e4d": "BakaSU",
+        "6d566f41bb329477d285da935e73709b5948947126a58ea349545e3cc1422563": "xxKSU",
         "1712198b939aa9cdec0907ddf3e18647034b5361dd31f070f6c18acd3edd7b99": "KernelSU Next",
     }
     flavor = families.get(sha(payload.get("kernel/Kconfig", (b"",))[0]))
     if not flavor or choice not in ("Custom", flavor):
-        fail("Unsupported Kconfig: expected a compatible BakaSU or KernelSU Next legacy fork")
+        fail("Unsupported Kconfig: expected a compatible BakaSU, xxKSU or KernelSU Next legacy fork")
     if not expected:
-        # Custom forks may adjust ordinary device compatibility code. No
-        # external Kbuild, installers or changes to access policy are accepted.
         repo, commit, digest = PINS[flavor]
         pin = download(repo, commit)
         if sha(pin) != digest:
@@ -106,6 +121,11 @@ def extract(archive, choice, selection, stage):
         path.write_bytes(content)
         path.chmod(0o644 | mode)
 
+    managers = {
+        "BakaSU": "BakaSU v1.0.0",
+        "xxKSU": "xxKSU v3.3.1-xx-20261207-42423a37",
+        "KernelSU Next": "KernelSU Next v3.4.2 (legacy driver)",
+    }
     return {
         "variant": flavor.replace(" ", "-"),
         "repository": slug,
@@ -113,20 +133,91 @@ def extract(archive, choice, selection, stage):
         "source_sha256": sha(archive),
         "preset": choice,
         "adapter": PINS[flavor][1],
-        "manager": "BakaSU v1.0.0" if flavor == "BakaSU" else "KernelSU Next v3.4.2 (legacy driver)",
+        "manager": managers[flavor],
     }
 
 
-def download(slug, ref):
-    url = f"https://codeload.github.com/{slug}/tar.gz/{ref}"
+def fetch_url(url, label):
     try:
         with urllib.request.urlopen(url, timeout=90) as response:
             data = response.read(LIMIT + 1)
     except urllib.error.HTTPError as e:
-        fail(f"Cannot fetch {slug} at {ref}: HTTP {e.code}. Check the repo and ref.")
+        fail(f"Cannot fetch {label}: HTTP {e.code}")
     if len(data) > LIMIT:
-        fail("SU source archive exceeds limit")
+        fail(f"{label} exceeds size limit")
     return data
+
+
+def download(slug, ref):
+    return fetch_url(f"https://codeload.github.com/{slug}/tar.gz/{ref}", f"{slug} at {ref}")
+
+
+def fetch_susfs_core(stage):
+    slug, commit, patch_path, expected = SUSFS
+    raw = fetch_url(f"https://raw.githubusercontent.com/{slug}/{commit}/{patch_path}", "SUSFS 4.14 patch")
+    if sha(raw) != expected:
+        fail("SUSFS patch checksum mismatch")
+    kept = []
+    on = False
+    for line in raw.decode("utf-8").splitlines(True):
+        if line.startswith("diff --git "):
+            parts = line.split()
+            on = len(parts) >= 3 and parts[2][2:] in SUSFS_CORE_FILES
+        if on:
+            kept.append(line)
+    if not kept:
+        fail("No SUSFS core files found in upstream patch")
+    (stage / "susfs-core.patch").write_text("".join(kept), encoding="utf-8", newline="\n")
+    return {
+        "repository": slug,
+        "commit": commit,
+        "path": patch_path,
+        "version": "v2.4.0",
+        "sha256": expected,
+    }
+
+
+def fetch_nomount(stage):
+    slug, commit, release, count, expected = NOMOUNT
+    archive = download(slug, commit)
+    if sha(archive) != expected:
+        fail("NoMount checksum mismatch")
+    nm_dir = stage / "nomount"
+    nm_dir.mkdir(parents=True, exist_ok=True)
+    needed = {"Kconfig", "Makefile", "nomount.c", "nomount.h"}
+    found = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        rev = tar.pax_headers.get("comment", "")
+        if rev != commit:
+            fail("NoMount archive revision mismatch")
+        for row in tar:
+            path = PurePosixPath(row.name)
+            if path.is_absolute() or ".." in path.parts:
+                fail("Unsafe NoMount archive path")
+            if len(path.parts) == 4 and path.parts[1:3] == ("kernel", "src") and path.parts[3] in needed and row.isfile():
+                found[path.parts[3]] = tar.extractfile(row).read()
+    if set(found) != needed:
+        fail(f"NoMount archive missing files: {sorted(needed - set(found))}")
+    for name in ("Kconfig", "nomount.c", "nomount.h"):
+        (nm_dir / name).write_bytes(found[name])
+    mk_lines = found["Makefile"].decode("utf-8").splitlines(True)
+    start = next((i for i, ln in enumerate(mk_lines) if ln.startswith("obj-$(CONFIG_NOMOUNT)")), None)
+    if start is None:
+        fail("Unexpected NoMount Makefile layout")
+    makefile = (
+        f"# NoMount {release}, {commit} ({count} commits).\n"
+        f'ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\"{count}\\"\n\n'
+        + "".join(mk_lines[start:])
+    )
+    (nm_dir / "Makefile").write_text(makefile, encoding="utf-8", newline="\n")
+    return {
+        "repository": slug,
+        "release": release,
+        "commit": commit,
+        "commits": count,
+        "mode": "integrate",
+        "sha256": expected,
+    }
 
 
 if __name__ == "__main__":
@@ -134,6 +225,8 @@ if __name__ == "__main__":
     choice = os.getenv("SU", "BakaSU")
     selected = resolve(choice, os.getenv("CUSTOM_REPO", ""), os.getenv("CUSTOM_REF", ""))
     meta = extract(download(*selected[:2]), choice, selected, stage)
-    (stage / "a32-source.json").write_text(json.dumps(meta))
+    meta["susfs"] = fetch_susfs_core(stage)
+    meta["nomount"] = fetch_nomount(stage)
+    (stage / "a32-source.json").write_text(json.dumps(meta), encoding="utf-8")
     print("Selected", meta["repository"], meta["driver_source"], file=sys.stderr)
     print(meta["variant"])
