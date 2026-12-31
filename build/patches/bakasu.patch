@@ -1,0 +1,706 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index c21c745..8acf46a 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -4,17 +4,13 @@ kernelsu-objs += policy/app_profile.o
+ kernelsu-objs += policy/feature.o
+ kernelsu-objs += policy/uid_policy.o
+ kernelsu-objs += feature/sucompat.o
+-kernelsu-objs += feature/kernel_umount.o
+ kernelsu-objs += feature/sulog.o
+-kernelsu-objs += feature/adb_root.o
+-kernelsu-objs += feature/selinux_hide/selinux_hide.o
+ kernelsu-objs += feature/shell_su_adb_only.o
+ kernelsu-objs += feature/module_blacklist.o
+ kernelsu-objs += hook/setuid_hook.o
+ 
+ ifndef CONFIG_KSU_DISABLE_MANAGER
+ ifeq ($(CONFIG_KSU_MULTI_MANAGER_SUPPORT),y)
+-kernelsu-objs += feature/dynamic_manager.o
+ endif
+ kernelsu-objs += manager/apk_sign.o
+ kernelsu-objs += manager/throne_tracker.o
+@@ -23,7 +19,6 @@ endif
+ 
+ kernelsu-objs += compat/kernel_compat.o
+ kernelsu-objs += infra/su_mount_ns.o
+-kernelsu-objs += infra/seccomp_cache.o
+ kernelsu-objs += infra/file_wrapper.o
+ kernelsu-objs += infra/event_queue.o
+ kernelsu-objs += runtime/boot_event.o
+@@ -49,7 +44,7 @@ endif
+ ccflags-y += -Wno-strict-prototypes -Wno-missing-prototypes
+ ccflags-y += -Wno-declaration-after-statement -Wno-unused-function -Wno-unused-variable -Wno-missing-braces
+ 
+-ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
++ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include -I$(objtree)/security/selinux
+ ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include
+ ccflags-y += -I$(src) -I$(src)/include
+ 
+@@ -63,29 +58,17 @@ GIT_BIN := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin git
+ 
+ KSU_SRC := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+ 
+-LOCAL_GIT_EXISTS := $(shell test -e $(KSU_SRC)/../.git && echo 1 || echo 0)
+-
+-ifeq ($(LOCAL_GIT_EXISTS),0)
+-$(info -- Can't find $(REPO_NAME) git submodule!)
+-$(info -- If you are using bazel to build this kernel,)
+-$(info -- Please go to Kbuild and change KSU_SRC to the absolute path of the KSU kernel folder.)
+-$(error You should use $(REPO_NAME) as a git submodule instead of copying code directly)
+-endif
+-
+ ifdef KBUILD_EXTMOD
+ include $(KSU_SRC)/tools/ddk_compatible.mk
+ endif
+ 
+-$(shell cd $(KSU_SRC); [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow)
+-KSU_LOCAL_VERSION := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-list --count HEAD)
+-KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
+ 
+-KSU_TAG_NAME    := $(shell cd $(KSU_SRC); $(GIT_BIN) describe --abbrev=0 --tags 2>/dev/null || echo "v4.1.0")
+-KSU_COMMIT_SHA  := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-parse --short=8 HEAD 2>/dev/null || echo "unknown")
+-ifneq ($(shell cd $(KSU_SRC); $(GIT_BIN) diff-index --quiet HEAD; echo $$?),0)
+-KSU_COMMIT_SHA  := $(KSU_COMMIT_SHA)-dirty
+-endif
+-KSU_BRANCH_NAME := $(shell cd $(KSU_SRC); $(GIT_BIN) branch --show-current 2>/dev/null || echo "unknown")
++# Reproducible, archive-pinned metadata from the full upstream commit.
++# Official latest release v1.0.0, code 35341.
++KSU_VERSION := 35341
++KSU_TAG_NAME := v1.0.0
++KSU_COMMIT_SHA := 5a0e8dd6-lumi-local
++KSU_BRANCH_NAME := lumi-9.0.4-bakasu
+ 
+ # call subst to process placeholders
+ KSU_VERSION_FULL := $(subst ",,$(CONFIG_KSU_FULL_NAME_FORMAT))
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 38288fe..dd09e63 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -246,8 +246,6 @@ int __init kernelsu_init(void)
+     ksu_selinux_init();
+     ksu_feature_init();
+     ksu_sulog_init();
+-    ksu_adb_root_init();
+-    ksu_selinux_hide_init();
+     ksu_shell_su_adb_only_init();
+ 
+     ksu_supercalls_init();
+@@ -336,9 +334,7 @@ void __exit kernelsu_exit(void)
+     ksu_allowlist_exit();
+ 
+     ksu_shell_su_adb_only_exit();
+-    ksu_selinux_hide_exit();
+     ksu_original_symbols_exit();
+-    ksu_adb_root_exit();
+     ksu_sulog_exit();
+     ksu_feature_exit();
+     ksu_module_blacklist_exit();
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index 8159d66..18a4bb2 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -406,10 +406,6 @@ static inline void ksu_handle_execveat_init(const char **filename_ptr, void *arg
+                 ksu_set_current_proc_unprivillege();
+         }
+ #endif
+-        int ret = ksu_adb_root_handle_execve_manual(filename, (struct user_arg_ptr *)envp);
+-        if (ret) {
+-            pr_err("adb root failed: %d\n", (int)ret);
+-        }
+     }
+ 
+ #ifdef CONFIG_KSU_MANUAL_HOOK
+diff --git a/kernel/feature/sulog.c b/kernel/feature/sulog.c
+index 7972b09..1790704 100644
+--- a/kernel/feature/sulog.c
++++ b/kernel/feature/sulog.c
+@@ -10,7 +10,7 @@
+ #include "sulog/event.h"
+ #include "sulog/fd.h"
+ 
+-static bool ksu_sulog_enabled __read_mostly = false;
++static bool ksu_sulog_enabled __read_mostly = true;
+ 
+ static int sulog_feature_get(u64 *value)
+ {
+@@ -43,7 +43,7 @@ void __init ksu_sulog_init(void)
+ {
+     int ret;
+ 
+-    ksu_sulog_enabled = false;
++    ksu_sulog_enabled = true;
+ 
+     ret = ksu_register_feature_handler(&sulog_handler);
+     if (ret) {
+diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
+index a2ff7a9..7eca9d1 100644
+--- a/kernel/hook/setuid_hook.c
++++ b/kernel/hook/setuid_hook.c
+@@ -83,67 +83,8 @@ static inline void ksu_set_ksud_status(uid_t new_uid)
+     }
+ }
+ 
+-#ifdef CONFIG_KSU_SUSFS
+-extern struct work_struct susfs_extra_works;
+-
+-static int handle_zygote_next_setresuid(uid_t new_uid)
+-{
+-    // Check if spawned process is isolated service first, and force to do umount if so
+-    if (is_isolated_process(new_uid)) {
+-        susfs_set_current_proc_no_su();
+-        susfs_set_current_proc_umounted();
+-        susfs_set_current_proc_umounted_for_zygote_next();
+-        goto do_susfs_work;
+-    }
+-
+-    // Check if spawned process is normal user app and needs to be umounted
+-    // Now app_profile for webview_zygote is available in KernelSU manager
+-    if (likely(is_appuid(new_uid) && ksu_uid_should_umount(new_uid))) {
+-        susfs_set_current_proc_no_su();
+-        susfs_set_current_proc_umounted();
+-        susfs_set_current_proc_umounted_for_zygote_next();
+-        goto do_susfs_work;
+-    }
+-
+-    // - Disable seccomp restriction for root allowed apps since running with "su" will disable seccomp anyway
+-    if (ksu_is_allow_uid_for_current(new_uid)) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+-        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+-            spin_lock_irq(&current->sighand->siglock);
+-            ksu_seccomp_allow_cache(current->seccomp.filter, ksu_get_syscall_no(reboot));
+-            spin_unlock_irq(&current->sighand->siglock);
+-        }
+-#else
+-        disable_seccomp();
+-#endif
+-        return 0;
+-    }
+-
+-    susfs_set_current_proc_no_su();
+-    return 0;
+-
+-do_susfs_work: {
+-    // Do not umount here as we are in init namespace now
+-
+-    // Handle extra susfs work
+-    if (!work_pending(&susfs_extra_works))
+-        schedule_work(&susfs_extra_works);
+-}
+-
+-    return 0;
+-}
+-#endif
+-
+ int ksu_handle_setuid(uid_t new_uid, uid_t old_uid)
+ {
+-#ifdef CONFIG_KSU_SUSFS
+-    // Only susfs will process zygote_next
+-    // We don't care it in Tracepoint / Manual hook
+-
+-    if (is_zygote_next(current_cred())) {
+-        handle_zygote_next_setresuid(new_uid);
+-    }
+-#endif
+     // We are only interested in processes spawned by zygote.
+     if (!is_zygote(current_cred())) {
+         return 0;
+@@ -154,15 +95,6 @@ int ksu_handle_setuid(uid_t new_uid, uid_t old_uid)
+     }
+ 
+     if (ksu_is_allow_uid_for_current(new_uid)) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+-        if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+-            spin_lock_irq(&current->sighand->siglock);
+-            ksu_seccomp_allow_cache(current->seccomp.filter, ksu_get_syscall_no(reboot));
+-            spin_unlock_irq(&current->sighand->siglock);
+-        }
+-#else
+-        disable_seccomp();
+-#endif
+         ksu_clear_current_proc_unprivillege();
+         if (ksu_is_manager_uid(new_uid)) {
+             pr_info("install fd for ksu manager(uid=%d)\n", new_uid);
+@@ -175,8 +107,6 @@ int ksu_handle_setuid(uid_t new_uid, uid_t old_uid)
+ 
+     ksu_set_current_proc_unprivillege();
+ 
+-    // Handle kernel umount
+-    ksu_handle_umount(old_uid, new_uid);
+ 
+     return 0;
+ }
+@@ -193,11 +123,9 @@ int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+ 
+ void __init ksu_setuid_hook_init(void)
+ {
+-    ksu_kernel_umount_init();
+ }
+ 
+ void __exit ksu_setuid_hook_exit(void)
+ {
+     pr_info("ksu_setuid_hook_exit\n");
+-    ksu_kernel_umount_exit();
+ }
+diff --git a/kernel/manager/apk_sign.c b/kernel/manager/apk_sign.c
+index 81ee181..fcddcd2 100644
+--- a/kernel/manager/apk_sign.c
++++ b/kernel/manager/apk_sign.c
+@@ -173,16 +173,6 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, u8 *matc
+         }
+     }
+ 
+-#ifdef CONFIG_KSU_MULTI_MANAGER_SUPPORT
+-    if (!signature_valid && ksu_is_dynamic_manager_enabled()) {
+-        sign_key = ksu_get_dynamic_manager_sign();
+-        if (certificate_size == sign_key.size && strcmp(sign_key.sha256, hash_str) == 0) {
+-            if (matched_index)
+-                *matched_index = KSU_SIGNATURE_INDEX_DYNAMIC_MANAGER;
+-            signature_valid = true;
+-        }
+-    }
+-#endif
+     return signature_valid;
+ }
+ 
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 1349435..dbfe5cd 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -53,8 +53,7 @@ static inline int __must_check ksu_kref_get_unless_zero(struct kref *kref)
+ 
+ // default profiles, these may be used frequently, so we cache it
+ static struct root_profile default_root_profile;
+-// This means that we will umount modules by default!
+-static struct non_root_profile default_non_root_profile = { .umount_modules = true };
++static struct non_root_profile default_non_root_profile = { .umount_modules = false };
+ 
+ static void __init init_default_profiles()
+ {
+@@ -138,35 +137,12 @@ static bool uid_policy_allow_su(uid_t uid, const struct app_profile *profile)
+ 
+ static bool uid_policy_should_umount(uid_t uid, const struct app_profile *profile)
+ {
+-    if (unlikely(ksu_is_manager_uid(uid))) {
+-        // we should not umount on manager!
+-        return false;
+-    }
+-#ifdef CONFIG_KSU_DISABLE_POLICY
+-    return !uid_policy_allow_su(uid, profile);
+-#else
+-    if (!profile) {
+-        // no app profile found, it must be non root app
+-        return READ_ONCE(default_non_root_profile.umount_modules);
+-    }
+-    if (profile->allow_su) {
+-        // if found and it is granted to su, we shouldn't umount for it
+-        return false;
+-    }
+-    // found an app profile
+-    if (profile->nrp_config.use_default)
+-        return READ_ONCE(default_non_root_profile.umount_modules);
+-    return profile->nrp_config.profile.umount_modules;
+-#endif
++    return false;
+ }
+ 
+ static bool default_uid_policy_umount(void)
+ {
+-#ifdef CONFIG_KSU_DISABLE_POLICY
+-    return true;
+-#else
+-    return READ_ONCE(default_non_root_profile.umount_modules);
+-#endif
++    return false;
+ }
+ 
+ static bool uid_policy_equal(const struct app_profile *old, const struct app_profile *new)
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 04e80ef..b6a5a5c 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -98,61 +98,7 @@ static bool has_call_to_spin_lock = false;
+ // https://github.com/rsuntk/KernelSU/blob/af9072e19d125a94797ae3c473e7e94c3d8c1bcc/kernel/app_profile.c#L79
+ void disable_seccomp(void)
+ {
+-    // https://github.com/backslashxx/KernelSU/tree/e28930645e764b9f0e5d0d1b0d5e236464939075/kernel/app_profile.c
+-    if (!current->seccomp.mode) {
+-        return;
+-    }
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0) || defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE))
+-    struct task_struct *fake;
+-    fake = kmalloc(sizeof(*fake), GFP_ATOMIC);
+-    if (!fake) {
+-        pr_err("%s: cannot allocate fake struct!\n", __func__);
+-        return;
+-    }
+-#endif
+-
+-    // Refer to kernel/seccomp.c: seccomp_set_mode_strict
+-    // When disabling Seccomp, ensure that current->sighand->siglock is held during the operation.
+-    spin_lock_irq(&current->sighand->siglock);
+-    // disable seccomp
+-#if defined(CONFIG_GENERIC_ENTRY) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+-    clear_syscall_work(SECCOMP);
+-#else
+-    clear_thread_flag(TIF_SECCOMP);
+-#endif
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0) || defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE))
+-    memcpy(fake, current, sizeof(*fake));
+-#endif
+-    current->seccomp.mode = 0;
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0) && !defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE))
+-    // put_seccomp_filter is allowed while we holding sighand
+-    put_seccomp_filter(current);
+-#endif
+-    current->seccomp.filter = NULL;
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0) || defined(KSU_OPTIONAL_SECCOMP_FILTER_CNT))
+-    atomic_set(&current->seccomp.filter_count, 0);
+-#endif
+-    spin_unlock_irq(&current->sighand->siglock);
+-
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0) || defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE))
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+-    // https://github.com/torvalds/linux/commit/bfafe5efa9754ebc991750da0bcca2a6694f3ed3#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R576-R577
+-    fake->flags |= PF_EXITING;
+-#elif NEED_BACKPORT_COMPAT
+-    if (has_call_to_spin_lock) {
+-        fake->flags |= PF_EXITING;
+-    } else {
+-        fake->sighand = NULL;
+-    }
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+-    // https://github.com/torvalds/linux/commit/0d8315dddd2899f519fe1ca3d4d5cdaf44ea421e#diff-45eb79a57536d8eccfc1436932f093eb5c0b60d9361c39edb46581ad313e8987R556-R558
+-    fake->sighand = NULL;
+-#endif
+-    seccomp_filter_release(fake);
+-    kfree(fake);
+-#endif
++    /* Preserve native seccomp; do not filter-escape approved callers. */
+ }
+ 
+ int escape_with_root_profile(void)
+@@ -246,7 +192,6 @@ int escape_with_root_profile(void)
+ 
+     commit_creds(cred);
+ 
+-    disable_seccomp();
+ 
+     if (profile->flags & FLAG_KSU_NO_NEW_PRIVS) {
+         set_thread_flag(TIF_KSU_DISABLE_ESCAPE_WITH_ROOT);
+diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
+index 9241432..e2a0045 100644
+--- a/kernel/runtime/boot_event.c
++++ b/kernel/runtime/boot_event.c
+@@ -30,7 +30,6 @@ void on_post_fs_data(void)
+     ksu_observer_init();
+     // sanity check, this may influence the performance
+     ksu_stop_input_hook_runtime();
+-    ksu_selinux_hide_handle_post_fs_data();
+ 
+     // retry forced features which failed at second stage
+     ksu_feature_apply_forced();
+@@ -40,42 +39,6 @@ void on_post_fs_data(void)
+     track_throne(0);
+ }
+ 
+-#if defined(CONFIG_EXT4_FS) && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0) || defined(KSU_HAS_MODERN_EXT4))
+-extern void ext4_unregister_sysfs(struct super_block *sb);
+-int nuke_ext4_sysfs(const char *mnt)
+-{
+-    struct path path;
+-    struct super_block *sb = NULL;
+-    const char *name = NULL;
+-    int err;
+-
+-    err = kern_path(mnt, 0, &path);
+-    if (err) {
+-        pr_err("nuke path err: %d\n", err);
+-        return err;
+-    }
+-
+-    sb = path.dentry->d_inode->i_sb;
+-    name = sb->s_type->name;
+-    if (strcmp(name, "ext4") != 0) {
+-        pr_info("nuke but module aren't mounted\n");
+-        path_put(&path);
+-        return -EINVAL;
+-    }
+-
+-    ext4_unregister_sysfs(sb);
+-    path_put(&path);
+-
+-    return 0;
+-}
+-#else
+-int nuke_ext4_sysfs(const char *mnt)
+-{
+-    pr_info("%s: feature not implemented!\n", __func__);
+-    return 0;
+-}
+-#endif
+-
+ void on_module_mounted(void)
+ {
+     pr_info("on_module_mounted!\n");
+@@ -87,5 +50,4 @@ void on_boot_completed(void)
+     ksu_boot_completed = true;
+     pr_info("on_boot_completed!\n");
+     track_throne(TRACK_THRONE_PRUNE_ONLY);
+-    ksu_selinux_hide_drop_backup_if_unused();
+ }
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index 8aefa2e..4b21f83 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -257,7 +257,7 @@ void ksu_handle_execveat_ksud(char *filename, struct user_arg_ptr *argv, struct
+         if (!init_second_stage_executed && check_argv(*argv, 1, "second_stage", buf, sizeof(buf))) {
+             pr_info("/system/bin/init second_stage executed via argv1 check\n");
+             ksu_preinit_release();
+-            ksu_selinux_hide_handle_second_stage();
++
+             apply_kernelsu_rules();
+             cache_sid();
+             setup_ksu_cred();
+@@ -277,7 +277,7 @@ void ksu_handle_execveat_ksud(char *filename, struct user_arg_ptr *argv, struct
+ 
+                 // This detect only happen in Android 10 +
+                 // But still init it to avoid we should handle more case
+-                ksu_selinux_hide_handle_second_stage();
++
+ 
+                 apply_kernelsu_rules();
+                 cache_sid();
+@@ -312,7 +312,7 @@ void ksu_handle_execveat_ksud(char *filename, struct user_arg_ptr *argv, struct
+ 
+                         // This detect only happen in Android 10 +
+                         // But still init it to avoid we should handle more case
+-                        ksu_selinux_hide_handle_second_stage();
++
+ 
+                         apply_kernelsu_rules();
+                         cache_sid();
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 53da0ac..dc61174 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -261,7 +261,7 @@ retry:
+ #endif
+ 
+     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
+-    ksu_permissive(db, KERNEL_SU_DOMAIN);
++    ksu_enforce(db, KERNEL_SU_DOMAIN);
+     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");
+     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "netdomain");
+     ksu_typeattribute(db, KERNEL_SU_DOMAIN, "bluetoothdomain");
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index e8d001c..731270a 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -199,13 +199,7 @@ static int do_report_event(void __user *arg)
+ 
+ static int do_set_sepolicy(void __user *arg)
+ {
+-    struct ksu_set_sepolicy_cmd cmd;
+-
+-    if (copy_from_user(&cmd, arg, sizeof(cmd))) {
+-        return -EFAULT;
+-    }
+-
+-    return handle_sepolicy((void __user *)(uintptr_t)cmd.data, cmd.data_len);
++    return -EOPNOTSUPP;
+ }
+ 
+ static int do_check_safemode(void __user *arg)
+@@ -632,34 +626,7 @@ static int do_manage_mark(void __user *arg)
+ 
+ static int do_nuke_ext4_sysfs(void __user *arg)
+ {
+-    struct ksu_nuke_ext4_sysfs_cmd cmd;
+-    char mnt[256];
+-    long ret;
+-
+-    if (copy_from_user(&cmd, arg, sizeof(cmd)))
+-        return -EFAULT;
+-
+-    if (!cmd.arg)
+-        return -EINVAL;
+-
+-    memset(mnt, 0, sizeof(mnt));
+-
+-    const char __user *mnt_user = (const char __user *)(unsigned long)cmd.arg;
+-
+-    ret = strncpy_from_user(mnt, mnt_user, sizeof(mnt));
+-    if (ret < 0) {
+-        pr_err("nuke ext4 copy mnt failed: %ld\n", ret);
+-        return -EFAULT;
+-    }
+-
+-    if (ret == sizeof(mnt)) {
+-        pr_err("nuke ext4 mnt path too long\n");
+-        return -ENAMETOOLONG;
+-    }
+-
+-    pr_info("do_nuke_ext4_sysfs: %s\n", mnt);
+-
+-    return nuke_ext4_sysfs(mnt);
++    return -EOPNOTSUPP;
+ }
+ 
+ struct list_head mount_list = LIST_HEAD_INIT(mount_list);
+@@ -731,124 +698,7 @@ static int ksu_umount_list_getlist(struct ksu_manage_try_umount_cmd *cmd, bool l
+ 
+ static int manage_try_umount(void __user *arg)
+ {
+-    struct mount_entry *new_entry, *entry, *tmp;
+-    struct ksu_manage_try_umount_cmd cmd;
+-    char buf[256] = { 0 };
+-
+-    if (copy_from_user(&cmd, arg, sizeof cmd))
+-        return -EFAULT;
+-
+-    switch (cmd.mode) {
+-    case KSU_UMOUNT_WIPE: {
+-        struct mount_entry *entry, *tmp;
+-        down_write(&mount_list_lock);
+-        list_for_each_entry_safe (entry, tmp, &mount_list, list) {
+-            pr_info("wipe_umount_list: removing entry: %s\n", entry->umountable);
+-            list_del(&entry->list);
+-            kfree(entry->umountable);
+-            kfree(entry);
+-        }
+-        up_write(&mount_list_lock);
+-
+-        return 0;
+-    }
+-
+-    case KSU_UMOUNT_ADD: {
+-        long len = strncpy_from_user(buf, (const char __user *)(uintptr_t)cmd.arg, 256);
+-        if (len <= 0)
+-            return -EFAULT;
+-
+-        buf[sizeof(buf) - 1] = '\0';
+-
+-        new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
+-        if (!new_entry)
+-            return -ENOMEM;
+-
+-        new_entry->umountable = kstrdup(buf, GFP_KERNEL);
+-        if (!new_entry->umountable) {
+-            kfree(new_entry);
+-            return -ENOMEM;
+-        }
+-
+-        down_write(&mount_list_lock);
+-
+-        // disallow dupes
+-        // if this gets too many, we can consider moving this whole task to a kthread
+-        list_for_each_entry (entry, &mount_list, list) {
+-            if (!strcmp(entry->umountable, buf)) {
+-                pr_info("cmd_manage_try_umount: %s is already here!\n", buf);
+-                up_write(&mount_list_lock);
+-                kfree(new_entry->umountable);
+-                kfree(new_entry);
+-                return -EEXIST;
+-            }
+-        }
+-
+-        // now check flags and add
+-        // this also serves as a null check
+-        if (cmd.flags)
+-            new_entry->flags = cmd.flags;
+-        else
+-            new_entry->flags = 0;
+-
+-        // debug
+-        list_add(&new_entry->list, &mount_list);
+-        up_write(&mount_list_lock);
+-        pr_info("cmd_manage_try_umount: %s added!\n", buf);
+-
+-        return 0;
+-    }
+-
+-    // this is just strcmp'd wipe anyway
+-    case KSU_UMOUNT_DEL: {
+-        long len = strncpy_from_user(buf, (const char __user *)(uintptr_t)cmd.arg, sizeof(buf) - 1);
+-        if (len <= 0)
+-            return -EFAULT;
+-
+-        buf[sizeof(buf) - 1] = '\0';
+-
+-        down_write(&mount_list_lock);
+-        list_for_each_entry_safe (entry, tmp, &mount_list, list) {
+-            if (!strcmp(entry->umountable, buf)) {
+-                pr_info("cmd_manage_try_umount: entry removed: %s\n", entry->umountable);
+-                list_del(&entry->list);
+-                kfree(entry->umountable);
+-                kfree(entry);
+-            }
+-        }
+-        up_write(&mount_list_lock);
+-
+-        return 0;
+-    }
+-    // this way userspace can deduce the memory it has to prepare.
+-    case KSU_UMOUNT_GETSIZE_LEGACY: {
+-        return ksu_umount_list_getsize(&cmd, true);
+-    }
+-
+-    case KSU_UMOUNT_GETSIZE_NEW: {
+-        return ksu_umount_list_getsize(&cmd, false);
+-    }
+-
+-    // WARNING! this is straight up pointerwalking.
+-    // this way we don't need to redefine the ioctl defs.
+-    // this also avoids us needing to kmalloc
+-    // userspace has to send pointer to memory or pointer to a VLA.
+-    // userspace also has to process the flat blob itself and zero init properly.
+-    case KSU_UMOUNT_GETLIST_LEGACY: {
+-        return ksu_umount_list_getlist(&cmd, true);
+-    }
+-
+-    case KSU_UMOUNT_GETLIST_NEW: {
+-        return ksu_umount_list_getlist(&cmd, false);
+-    }
+-    default: {
+-        pr_err("cmd_manage_try_umount: invalid operation %u\n", cmd.mode);
+-        return -EINVAL;
+-    }
+-
+-    } // switch(cmd.mode)
+-
+-    return 0;
++    return -EOPNOTSUPP;
+ }
+ 
+ static int do_set_init_pgrp(void __user *arg)
+@@ -1040,27 +890,7 @@ static int do_get_hook_type(void __user *arg)
+ 
+ static int do_dynamic_manager(void __user *arg)
+ {
+-#if !defined(CONFIG_KSU_MULTI_MANAGER_SUPPORT) || defined(CONFIG_KSU_DISABLE_MANAGER)
+     return -EOPNOTSUPP;
+-#else
+-    struct ksu_dynamic_manager_cmd cmd;
+-
+-    if (copy_from_user(&cmd, arg, sizeof(cmd))) {
+-        pr_err("dynamic_manager: copy_from_user failed\n");
+-        return -EFAULT;
+-    }
+-
+-    int ret = ksu_handle_dynamic_manager(&cmd);
+-    if (ret)
+-        return ret;
+-
+-    if (cmd.operation == DYNAMIC_MANAGER_OP_GET && copy_to_user(arg, &cmd, sizeof(cmd))) {
+-        pr_err("dynamic_manager: copy_to_user failed\n");
+-        return -EFAULT;
+-    }
+-
+-    return 0;
+-#endif
+ }
+ 
+ #ifndef CONFIG_KSU_DISABLE_MANAGER

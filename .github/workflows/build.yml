@@ -1,0 +1,75 @@
+name: Build Kernel
+run-name: A325F · ${{ inputs.su || 'Build checks' }}
+on:
+  workflow_dispatch:
+    inputs:
+      su:
+        description: Root (BakaSU 1.0.0 or Next legacy for Manager 3.4.2)
+        type: choice
+        options: [BakaSU, KernelSU Next, Custom]
+        default: BakaSU
+        required: true
+      repo:
+        description: 'Custom only: public GitHub URL (compatible BakaSU or Next fork)'
+        type: string
+        required: false
+      ref:
+        description: 'SU tag, branch or commit (blank: pinned; Custom: HEAD)'
+        type: string
+        required: false
+  push:
+    branches: [kernelsu]
+    paths: ['.github/workflows/build.yml', 'build/**', 'drivers/Kconfig', 'drivers/Makefile']
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/kernelsu'
+    strategy:
+      fail-fast: false
+      matrix:
+        su: ${{ fromJSON(github.event_name == 'push' && '["BakaSU","KernelSU Next"]' || format('[{0}]', toJSON(inputs.su))) }}
+    name: ${{ matrix.su }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SU: ${{ matrix.su }}
+      CUSTOM_REPO: ${{ inputs.repo }}
+      CUSTOM_REF: ${{ inputs.ref }}
+      JOBS: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare driver
+        run: bash build/prepare.sh
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison build-essential cpio curl flex libelf-dev libssl-dev libxml2 lz4 rsync xz-utils zlib1g-dev
+      - name: Compile and check
+        run: bash build/build.sh
+      - name: Repack Lumi 9.0.4 boot image
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            https://raw.githubusercontent.com/LumiROM/LumiROM/6cbbbe42bf82af868add80bbc22549c6e1245fd1/LumiROM/Devices/SM-A325F/boot.img -o lumi-boot.img
+          mkdir a32-boot
+          python3 "$GITHUB_WORKSPACE/build/pack.py" lumi-boot.img a32-result a32-boot/boot.img > a32-boot/SHA256SUMS
+          (cd a32-boot && sha256sum -c SHA256SUMS)
+          cp a32-result/build.json a32-boot/kernel-info.json
+          echo 'Experimental boot.img for A325F LumiROM 9.0.4 only. Not device-tested. The download ZIP is not an installer.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: A325F-9.0.4-${{ matrix.su }}-kernel-${{ github.run_number }}
+          path: ${{ runner.temp }}/a32-result/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: A325F-9.0.4-${{ matrix.su }}-boot-img-${{ github.run_number }}
+          path: ${{ runner.temp }}/a32-boot/
+          if-no-files-found: error
+          retention-days: 14

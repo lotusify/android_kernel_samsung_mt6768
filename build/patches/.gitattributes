@@ -1,0 +1,2 @@
+# Context lines use a leading space. Check new code with git apply --whitespace=error.
+*.patch -whitespace
